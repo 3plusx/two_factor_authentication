@@ -3,8 +3,10 @@ Dummy::Application.routes.draw do
   root to: "home#index"
 
   match "/dashboard", to: "home#dashboard", as: :dashboard, via: [:get]
+  get "/secret", to: "home#secret", as: :secret
 
   devise_for :users
+  devise_for :secure_users
 
   # The priority is based upon order of creation:
   # first created -> highest priority.

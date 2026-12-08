@@ -137,8 +137,13 @@ describe Devise::Models::TwoFactorAuthenticatable do
         end
 
         it "returns uri with user's email" do
-          expect(instance.provisioning_uri).
-            to match(%r{otpauth://totp/houdini@example.com\?secret=\w{32}})
+          uri = URI.parse(instance.provisioning_uri)
+          params = URI.decode_www_form(uri.query).to_h
+
+          expect(uri.scheme).to eq('otpauth')
+          expect(uri.host).to eq('totp')
+          expect(URI.decode_www_form_component(uri.path)).to eq('/houdini@example.com')
+          expect(params['secret']).to match(/\w{32}/)
         end
 
         it 'returns uri with issuer option' do
@@ -147,15 +152,14 @@ describe Devise::Models::TwoFactorAuthenticatable do
         end
 
         it 'returns uri with issuer option' do
-          require 'cgi'
           uri = URI.parse(instance.provisioning_uri('houdini', issuer: 'Magic'))
-          params = CGI.parse(uri.query)
+          params = URI.decode_www_form(uri.query).to_h
 
           expect(uri.scheme).to eq('otpauth')
           expect(uri.host).to eq('totp')
-          expect(uri.path).to eq('/Magic:houdini')
-          expect(params['issuer'].shift).to eq('Magic')
-          expect(params['secret'].shift).to match(/\w{32}/)
+          expect(URI.decode_www_form_component(uri.path)).to eq('/Magic:houdini')
+          expect(params['issuer']).to eq('Magic')
+          expect(params['secret']).to match(/\w{32}/)
         end
       end
     end
@@ -320,6 +324,84 @@ describe Devise::Models::TwoFactorAuthenticatable do
 
         expect(user2.encrypted_otp_secret_key_salt).
           to_not eq instance.encrypted_otp_secret_key_salt
+      end
+    end
+  end
+
+  context 'with an ActiveRecord model' do
+    let(:user) { create_user }
+
+    describe '#create_direct_otp' do
+      it 'persists the code and the time it was sent' do
+        Timecop.freeze do
+          user.create_direct_otp
+          user.reload
+
+          expect(user.direct_otp).to match(/\A\d{6}\z/)
+          expect(user.direct_otp_sent_at).to be_within(1.second).of(Time.now)
+        end
+      end
+    end
+
+    describe '#authenticate_direct_otp' do
+      it 'clears the persisted code after a successful match' do
+        user.create_direct_otp
+        code = user.reload.direct_otp
+
+        expect(user.authenticate_direct_otp(code)).to eq(true)
+        user.reload
+        expect(user.direct_otp).to be_nil
+        expect(user.direct_otp_sent_at).to be_nil
+      end
+    end
+
+    describe '#send_new_otp' do
+      it 'delivers the persisted code' do
+        user.send_new_otp
+
+        expect(SMSProvider.last_message.body).to eq(user.reload.direct_otp)
+      end
+    end
+
+    describe '#authenticate_totp' do
+      shared_examples 'persisted totp' do
+        let(:secret) { record.generate_totp_secret }
+
+        before do
+          record.otp_secret_key = secret
+          record.save!
+        end
+
+        it 'stores the last used time step as a time' do
+          expect(record.authenticate_totp(ROTP::TOTP.new(secret).now)).to eq(true)
+          record.save!
+
+          expect(record.reload.totp_timestamp).to be_a(Time)
+        end
+
+        it 'rejects a reused code after the record is reloaded' do
+          code = ROTP::TOTP.new(secret).now
+          expect(record.authenticate_totp(code)).to eq(true)
+          record.save!
+
+          expect(record.class.find(record.id).authenticate_totp(code)).to eq(false)
+        end
+      end
+
+      context 'with a plain secret' do
+        let(:record) { user }
+        include_examples 'persisted totp'
+      end
+
+      context 'with an encrypted secret' do
+        let(:record) { create_secure_user }
+        include_examples 'persisted totp'
+
+        it 'keeps the secret encrypted in the database' do
+          expect(record.reload.encrypted_otp_secret_key).to be_present
+          expect(record.encrypted_otp_secret_key).not_to include(secret)
+          expect(record.otp_secret_key).to eq(secret)
+        end
       end
     end
   end

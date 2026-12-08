@@ -3,20 +3,14 @@ include AuthenticatedModelHelper
 
 feature "User of two factor authentication" do
   context 'sending two factor authentication code via SMS' do
-    shared_examples 'sends and authenticates code' do |user, type|
-      before do
-        user.reload
-        if type == 'encrypted'
-          allow(User).to receive(:has_one_time_password).with(encrypted: true)
-        end
-      end
-
+    shared_examples 'sends and authenticates code' do |scope|
       it 'does not send an SMS before the user has signed in' do
+        user
         expect(SMSProvider.messages).to be_empty
       end
 
       it 'sends code via SMS after sign in' do
-        visit new_user_session_path
+        visit send("new_#{scope}_session_path")
         complete_sign_in_form_for(user)
 
         expect(page).to have_content 'Enter the code that was sent to you'
@@ -28,10 +22,8 @@ feature "User of two factor authentication" do
       end
 
       it 'authenticates a valid OTP code' do
-        visit new_user_session_path
+        visit send("new_#{scope}_session_path")
         complete_sign_in_form_for(user)
-
-        expect(page).to have_content('You are signed in as Marissa')
 
         fill_in 'code', with: SMSProvider.last_message.body
         click_button 'Submit'
@@ -42,10 +34,101 @@ feature "User of two factor authentication" do
 
         expect(current_path).to eq root_path
       end
+
+      it 'sends a new code when the user asks to resend it' do
+        visit send("new_#{scope}_session_path")
+        complete_sign_in_form_for(user)
+
+        click_link 'Resend Code'
+
+        expect(page).to have_content('Your authentication code has been sent.')
+        expect(SMSProvider.messages.size).to eq(2)
+
+        fill_in 'code', with: SMSProvider.last_message.body
+        click_button 'Submit'
+
+        expect(page).to have_content('Two factor authentication successful.')
+      end
     end
 
-    it_behaves_like 'sends and authenticates code', create_user('not_encrypted')
-    it_behaves_like 'sends and authenticates code', create_user, 'encrypted'
+    context 'for a user with a plain OTP secret' do
+      let(:user) { create_user }
+
+      it_behaves_like 'sends and authenticates code', :user
+    end
+
+    context 'for a second devise scope with an encrypted OTP secret' do
+      let(:user) { create_secure_user }
+
+      it_behaves_like 'sends and authenticates code', :secure_user
+    end
+  end
+
+  context 'authenticating with an authenticator app (TOTP)' do
+    shared_examples 'authenticates a TOTP code' do |scope|
+      let(:secret) { user.generate_totp_secret }
+
+      before do
+        user.update!(otp_secret_key: secret)
+        visit send("new_#{scope}_session_path")
+        complete_sign_in_form_for(user)
+      end
+
+      it 'asks for the authenticator code without sending an SMS' do
+        expect(page).to have_content('Enter the code from your authenticator app')
+        expect(SMSProvider.messages).to be_empty
+      end
+
+      it 'accepts a valid TOTP code' do
+        fill_in 'code', with: ROTP::TOTP.new(secret).now
+        click_button 'Submit'
+
+        expect(page).to have_content('Two factor authentication successful.')
+        expect(current_path).to eq root_path
+      end
+
+      it 'rejects an invalid TOTP code' do
+        fill_in 'code', with: 'incorrect'
+        click_button 'Submit'
+
+        expect(page).to have_content('Attempt failed')
+        expect(page).to have_content('Enter the code from your authenticator app')
+      end
+
+      it 'sends a code by SMS on request instead' do
+        click_link 'Send me a code instead'
+
+        expect(SMSProvider.messages.size).to eq(1)
+        fill_in 'code', with: SMSProvider.last_message.body
+        click_button 'Submit'
+
+        expect(page).to have_content('Two factor authentication successful.')
+      end
+    end
+
+    context 'for a user with a plain OTP secret' do
+      let(:user) { create_user }
+
+      it_behaves_like 'authenticates a TOTP code', :user
+    end
+
+    context 'for a second devise scope with an encrypted OTP secret' do
+      let(:user) { create_secure_user }
+
+      it_behaves_like 'authenticates a TOTP code', :secure_user
+    end
+  end
+
+  scenario 'user who does not need two factor authentication goes straight in' do
+    allow_any_instance_of(User).to receive(:need_two_factor_authentication?).and_return(false)
+    user = create_user
+
+    visit new_user_session_path
+    complete_sign_in_form_for(user)
+    visit dashboard_path
+
+    expect(page).to have_content('Your Personal Dashboard')
+    expect(SMSProvider.messages).to be_empty
   end
 
   scenario "must be logged in" do
@@ -91,6 +174,28 @@ feature "User of two factor authentication" do
       end
 
       expect(page).to have_content("Access completely denied")
+      expect(page).to have_content("You are signed out")
+    end
+
+    scenario "failed attempts are reset after a successful code" do
+      visit user_two_factor_authentication_path
+
+      fill_in "code", with: "incorrect"
+      click_button "Submit"
+      expect(user.reload.second_factor_attempts_count).to eq(1)
+
+      fill_in "code", with: SMSProvider.last_message.body
+      click_button "Submit"
+
+      expect(page).to have_content("Two factor authentication successful.")
+      expect(user.reload.second_factor_attempts_count).to eq(0)
+    end
+
+    scenario "can sign out from the two factor page" do
+      visit user_two_factor_authentication_path
+
+      click_button "Sign out"
+
       expect(page).to have_content("You are signed out")
     end
 
